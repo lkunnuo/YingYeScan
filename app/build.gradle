@@ -1,0 +1,41 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'cn.yingye.scan'
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+    defaultConfig {
+        applicationId "cn.yingye.scan"
+        minSdk 26
+        targetSdk 35
+        versionCode 120
+        versionName "1.2.0"
+        ndk {
+            if (project.hasProperty('arm64Only')) {
+                abiFilters 'arm64-v8a'
+            } else {
+                abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'
+            }
+        }
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies { implementation 'org.opencv:opencv:4.13.0' }
+
+// Use exactly the app's OpenCV binaries for the optional emulator tests.
+tasks.register("prepareLab") {
+    doLast {
+        def aar = configurations.releaseRuntimeClasspath.files.find {
+            it.name.startsWith("opencv-") && it.name.endsWith(".aar")
+        }
+        if (!aar) throw new GradleException("OpenCV AAR unavailable")
+        project.sync {
+            from zipTree(aar)
+            include "classes.jar", "jni/*/*.so"
+            into layout.buildDirectory.dir("lab-dependencies")
+        }
+    }
+}
