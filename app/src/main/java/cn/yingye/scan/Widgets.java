@@ -148,7 +148,10 @@ final class Widgets {
     private boolean tapPoint;
     FrameFocus listener;
     Quad q;
-    boolean ready, fixed;
+    boolean ready, fixed, focusing;
+    int drag = -1;
+    java.util.function.BooleanSupplier startAdjust;
+    java.util.function.Consumer<Quad> adjust;
     float tapX, tapY;
     long tapped = -5000, flash = -5000;
 
@@ -166,7 +169,38 @@ final class Widgets {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-      if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+      int action = event.getActionMasked();
+      if (action == MotionEvent.ACTION_DOWN && fixed && q != null) {
+        double near = 30 * d;
+        for (int i = 0; i < 4; i++) {
+          double dist =
+              Math.hypot(event.getX() - q.x(i) * getWidth(), event.getY() - q.y(i) * getHeight());
+          if (dist < near) {
+            drag = i;
+            near = dist;
+          }
+        }
+        if (drag >= 0 && startAdjust != null && !startAdjust.getAsBoolean()) drag = -1;
+      }
+      if (drag >= 0) {
+        if (fixed
+            && q != null
+            && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
+          double[] coords = q.p.clone();
+          coords[drag * 2] = ScreenFinder.clamp(event.getX() / getWidth());
+          coords[drag * 2 + 1] = ScreenFinder.clamp(event.getY() / getHeight());
+          Quad next = new Quad(coords);
+          if (next.valid() && next.area() > .035) {
+            q = next;
+            invalidate();
+          }
+        }
+        if (action == MotionEvent.ACTION_UP && adjust != null && fixed && q != null)
+          adjust.accept(q);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) drag = -1;
+        return true;
+      }
+      if (action == MotionEvent.ACTION_UP) {
         tapPoint = true;
         tapX = event.getX();
         tapY = event.getY();
@@ -201,7 +235,8 @@ final class Widgets {
     }
 
     void outline(Quad value, boolean focused, boolean locked) {
-      if (q == value && ready == focused && fixed == locked) return;
+      if (!locked) drag = -1;
+      if (q == null && value == null && ready == focused && fixed == locked) return;
       q = value;
       ready = focused;
       fixed = locked;
@@ -211,7 +246,7 @@ final class Widgets {
     protected void onDraw(Canvas c) {
       float w = getWidth(), h = getHeight();
       if (q != null) {
-        int color = fixed ? 0xff81c6ff : ready ? MINT : 0xffffdb88;
+        int color = fixed || focusing ? 0xff81c6ff : ready ? MINT : 0xffffdb88;
         path.rewind();
         for (int i = 0; i < 4; i++) {
           float x = (float) q.x(i) * w, y = (float) q.y(i) * h;
@@ -228,6 +263,7 @@ final class Widgets {
         outline.setColor(color);
         brackets.setColor(color);
         c.drawPath(path, outline);
+        if (fixed) for (int i = 0; i < 8; i += 2) c.drawCircle(a[i], a[i + 1], 6 * d, brackets);
         Paint thick = brackets;
         for (int i = 0; i < 8; i += 2)
           for (int delta : DIRS) {

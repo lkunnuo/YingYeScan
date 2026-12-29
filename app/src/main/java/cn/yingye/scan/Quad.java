@@ -6,12 +6,42 @@ import org.opencv.core.*;
 // Clockwise corners, top left first. Normalized in the upright, uncropped preview.
 final class Quad {
   final double[] p;
+  // The editor uses in-bounds handles. When the measured lines meet just
+  // outside the sensor, retain their intersection for the warp only.
+  final Quad projection;
   static final double PHONE = 1320.0 / 2868.0;
   static final Quad FULL = new Quad(0, 0, 1, 0, 1, 1, 0, 1);
   static final Quad GUIDE = new Quad(.209, .026, .791, .026, .791, .974, .209, .974);
 
   Quad(double... xy) {
+    this(xy, null);
+  }
+
+  private Quad(double[] xy, Quad projection) {
     p = xy.clone();
+    this.projection = projection;
+  }
+
+  Quad projected(double[] xy) {
+    if (xy == null || xy.length != 8) return this;
+    boolean outside = false;
+    for (int i = 0; i < 8; i++) {
+      double value = xy[i];
+      if (!Double.isFinite(value)
+          || value < -.12
+          || value > 1.12
+          || Math.abs(p[i] - Math.max(0, Math.min(1, value))) > 1e-6) return this;
+      outside |= value < 0 || value > 1;
+    }
+    Quad q = new Quad(xy);
+    if (!outside || q.area() > area() * 1.18 || q.area() < area() * .97) return this;
+    for (int i = 0; i < 4; i++) {
+      double cross =
+          (q.x(i + 1) - q.x(i)) * (q.y(i + 2) - q.y(i + 1))
+              - (q.y(i + 1) - q.y(i)) * (q.x(i + 2) - q.x(i + 1));
+      if (cross <= .003) return this;
+    }
+    return new Quad(p, q);
   }
 
   double x(int i) {
@@ -61,6 +91,17 @@ final class Quad {
       f2 = scale * scale;
     double aspect = Math.sqrt((ux * ux + uy * uy + f2 * g * g) / (vx * vx + vy * vy + f2 * k * k));
     return Double.isFinite(aspect) && aspect > .08 && aspect < 12 ? aspect : fallback;
+  }
+
+  boolean encloses(Quad other, double tolerance) {
+    for (int i = 0; i < 4; i++) {
+      double dx = x(i + 1) - x(i), dy = y(i + 1) - y(i);
+      double margin = tolerance * Math.hypot(dx, dy);
+      for (int j = 0; j < 4; j++) {
+        if (dx * (other.y(j) - y(i)) - dy * (other.x(j) - x(i)) < -margin) return false;
+      }
+    }
+    return true;
   }
 
   boolean valid() {

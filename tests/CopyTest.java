@@ -39,6 +39,24 @@ final class CopyTest {
     Quad frame = CameraProfile.map(view, 9. / 16, .75, .75);
     check(Math.abs(frame.x(0) - .275) < 1e-8, "stream crop");
     check(CameraProfile.map(frame, .75, 9. / 16, .75).diff(view) < 1e-6, "reverse mapping");
+    check(!CameraProfile.fits(Quad.FULL, .75, 9. / 16, .75), "wide photo clipped the sides");
+    check(!CameraProfile.fits(Quad.FULL, 4. / 3, 16. / 9, 4. / 3), "landscape cropped the top");
+    check(CameraProfile.fits(frame, .75, 9. / 16, .75), "mapped rectangle should fit");
+    Quad middle = new Quad(.27, .24, .72, .27, .73, .74, .29, .76);
+    for (int rotation : new int[] {0, 90, 180, 270}) {
+      double sensor = CameraProfile.aspect(new Size(4000, 3000), rotation);
+      for (Size pv : new Size[] {new Size(1280, 720), new Size(1280, 960), new Size(1440, 1080)}) {
+        for (Size jpg :
+            new Size[] {new Size(4000, 3000), new Size(3840, 2160), new Size(3200, 2400)}) {
+          double from = CameraProfile.aspect(pv, rotation),
+              to = CameraProfile.aspect(jpg, rotation);
+          Quad mapped = CameraProfile.map(middle, from, to, sensor);
+          check(CameraProfile.fits(middle, from, to, sensor), "central screen clipped");
+          check(
+              CameraProfile.map(mapped, to, from, sensor).diff(middle) < 1e-6, "camera round trip");
+        }
+      }
+    }
     ByteBuffer buffer = ByteBuffer.wrap(new byte[] {0, 1, 0, 2, 0, 0, 0, 3, 0, 4, 0});
     buffer.position(1);
     byte[] data = new byte[8];

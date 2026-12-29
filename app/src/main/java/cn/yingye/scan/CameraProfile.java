@@ -82,13 +82,31 @@ final class CameraProfile {
     return best;
   }
 
+  private static double horizontalScale(double from, double to, double full) {
+    return Math.min(1, from / full) / Math.min(1, to / full);
+  }
+
+  private static double verticalScale(double from, double to, double full) {
+    return Math.min(1, full / from) / Math.min(1, full / to);
+  }
+
+  // Check before clamping. A point at the edge of a 4:3 analysis buffer
+  // may be outside the 16:9 output on a different camera.
+  static boolean fits(Quad q, double from, double to, double full) {
+    if (q == null) return false;
+    if (Math.abs(from - to) < .001) return true;
+    double sx = horizontalScale(from, to, full), sy = verticalScale(from, to, full);
+    for (int i = 0; i < 4; i++)
+      if (Math.abs(q.x(i) - .5) * sx > .5 || Math.abs(q.y(i) - .5) * sy > .5) return false;
+    return true;
+  }
+
   // The HAL uses a centered crop when stream and sensor proportions differ.
   // Map a normalized preview rectangle into the full-resolution output.
   static Quad map(Quad q, double from, double to, double full) {
     if (q == null || Math.abs(from - to) < .001) return q;
     double[] p = q.p.clone();
-    double sx = Math.min(1, from / full) / Math.min(1, to / full),
-        sy = Math.min(1, full / from) / Math.min(1, full / to);
+    double sx = horizontalScale(from, to, full), sy = verticalScale(from, to, full);
     for (int k = 0; k < 8; k += 2) {
       p[k] = Math.max(0, Math.min(1, .5 + (p[k] - .5) * sx));
       p[k + 1] = Math.max(0, Math.min(1, .5 + (p[k + 1] - .5) * sy));

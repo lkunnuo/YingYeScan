@@ -1,5 +1,8 @@
 package cn.yingye.scan;
 
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -135,6 +138,7 @@ final class Library {
     volatile int mode = Vision.HD, rotation = 0, turns = 0, w = 0, h = 0, layers = 0;
     volatile boolean screen = true, automatic = true, busy;
     volatile String error = "";
+    volatile boolean review, partial;
     volatile Quad q;
     volatile double ratio = Quad.PHONE;
     volatile String version = "";
@@ -156,15 +160,27 @@ final class Library {
           turns = Integer.parseInt(data.getProperty("turns"));
           screen = Boolean.parseBoolean(data.getProperty("phone"));
           automatic = Boolean.parseBoolean(data.getProperty("auto"));
+          if (automatic && !screen && Boolean.parseBoolean(data.getProperty("smart")))
+            ratio = Formats.SMART;
+          partial = Boolean.parseBoolean(data.getProperty("partial", "false"));
           if (data.containsKey("q0")) {
             double[] p = new double[8];
             for (int i = 0; i < 8; i++) p[i] = Double.parseDouble(data.getProperty("q" + i));
             q = new Quad(p);
+            if (partial && data.containsKey("project0")) {
+              double[] ext = new double[8];
+              for (int i = 0; i < 8; i++)
+                ext[i] = Double.parseDouble(data.getProperty("project" + i, "NaN"));
+              q = q.projected(ext);
+            }
           }
           w = Integer.parseInt(data.getProperty("w"));
           h = Integer.parseInt(data.getProperty("h"));
           version = data.getProperty("version", "");
           layers = Integer.parseInt(data.getProperty("layers", "0"));
+          review =
+              Boolean.parseBoolean(
+                  data.getProperty("review", "" + (screen && q != null && q.area() > .999)));
         } catch (Exception e) {
           error = "读取失败，请重新处理";
         }
@@ -215,6 +231,7 @@ final class Library {
       d.setProperty("mode", "" + mode);
       d.setProperty("rot", "" + rotation);
       d.setProperty("ratio", Double.toString(ratio));
+      if (ratio == Formats.SMART) d.setProperty("smart", "true");
       d.setProperty("turns", "" + turns);
       d.setProperty("phone", "" + screen);
       d.setProperty("auto", "" + automatic);
@@ -222,7 +239,12 @@ final class Library {
       d.setProperty("h", "" + h);
       d.setProperty("version", version);
       d.setProperty("layers", "" + layers);
+      d.setProperty("review", "" + review);
+      if (partial) d.setProperty("partial", "true");
       if (q != null) for (int i = 0; i < 8; i++) d.setProperty("q" + i, "" + q.p[i]);
+      if (partial && q != null && q.projection != null)
+        for (int i = 0; i < 8; i++)
+          d.setProperty("project" + i, Double.toString(q.projection.p[i]));
       ByteArrayOutputStream stream = new ByteArrayOutputStream();
       d.store(stream, null);
       write(meta, stream.toByteArray());
@@ -256,14 +278,18 @@ final class Library {
         Page candidate = new Page(dir);
         candidate.mode = style;
         candidate.rotation = rotation;
-        candidate.ratio = ratio;
+        candidate.ratio = r.ratio;
         candidate.q = r.corners;
-        candidate.screen = phone;
+        candidate.screen = r.screen;
         candidate.turns = rotationSteps;
         candidate.automatic = false;
         candidate.w = r.w;
         candidate.h = r.h;
         candidate.layers = r.layers;
+        // Keep an unresolved full page marked through filters and rotation.
+        candidate.partial = r.partial || (partial && !find && corners == q);
+        candidate.review =
+            !candidate.partial && (find || review && corners == q) && r.corners.area() > .999;
         candidate.version = next;
         candidate.save();
       } catch (IOException | RuntimeException | OutOfMemoryError ex) {
@@ -272,8 +298,11 @@ final class Library {
         if (meta.isFile()) ratio = new Page(dir).ratio;
         throw ex;
       }
+      partial = r.partial || (partial && !find && corners == q);
+      review = !partial && (find || review && corners == q) && r.corners.area() > .999;
       q = r.corners;
-      screen = phone;
+      ratio = r.ratio;
+      screen = r.screen;
       mode = style;
       turns = rotationSteps;
       automatic = false;
@@ -331,10 +360,36 @@ final class Library {
         base.listFiles(
             f -> f.isDirectory() && f.getName().matches("[.]convert-[0-9]{13}-[a-f0-9]{8}"));
     if (temp != null) for (File stage : temp) io.execute(() -> erase(stage));
-    String last = read(new File(root, "active"), "");
     File[] all = dirs(base);
+    String last = activeName(root, all);
     for (File f : all) if (f.getName().equals(last)) current = open(f);
     if (current == null) current = all.length == 0 ? newBook() : open(all[all.length - 1]);
+  }
+
+  // After abrupt power loss an earlier build could leave the new id synced
+  // in the staging file, with the previous rename missing from the directory.
+  // Accept only a complete id of an existing book, never a path from the file.
+  static String activeName(File root, File[] books) {
+    File active = new File(root, "active"), pending = new File(root, "active.writing");
+    if (pending.isFile() && pending.lastModified() >= active.lastModified()) {
+      String next = read(pending, "");
+      for (File dir : books) if (dir.getName().equals(next)) return next;
+    }
+    return read(active, "");
+  }
+
+  private void rememberBook(String name) throws IOException, ErrnoException {
+    File root = base.getParentFile(), active = new File(root, "active");
+    if (!new File(root, "active.writing").exists() && name.equals(read(active, ""))) return;
+    write(active, name);
+    // Sync the rename too, only when changing books. Never block a capture
+    // or a preview frame on this extra directory sync.
+    FileDescriptor directory = Os.open(root.getPath(), OsConstants.O_RDONLY, 0);
+    try {
+      Os.fsync(directory);
+    } finally {
+      Os.close(directory);
+    }
   }
 
   Book open(File f) {
@@ -345,8 +400,8 @@ final class Library {
     }
     current = b;
     try {
-      write(new File(base.getParentFile(), "active"), f.getName());
-    } catch (IOException e) {
+      rememberBook(f.getName());
+    } catch (IOException | ErrnoException e) {
       Log.w("YingYe", "active", e);
     }
     return b;

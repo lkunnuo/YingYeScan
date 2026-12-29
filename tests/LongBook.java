@@ -11,7 +11,7 @@ final class LongBook {
     try {
       Library lib = Library.get(lab);
       Library.Book book = lib.current;
-      for (int i = 0; i < 60; i++) {
+      for (int i = 0; i < 100; i++) {
         Library.Page p = new Library.Page(new File(book.dir, Library.id()));
         Library.linkOrCopy(new File("page" + (i % 3) + ".jpg"), p.raw);
         p.originalPage();
@@ -41,7 +41,7 @@ final class LongBook {
                           + "MiB");
               });
       Library.Book result = new Library.Book(directory);
-      if (result.readyCount() != 60) throw new AssertionError("missing pages");
+      if (result.readyCount() != 100) throw new AssertionError("missing pages");
       long converted = System.currentTimeMillis();
       try (FileOutputStream pdf = new FileOutputStream("longscan.pdf")) {
         PdfStream.export(pdf, result.snapshot(), true, null);

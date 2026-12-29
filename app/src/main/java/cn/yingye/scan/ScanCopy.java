@@ -1,6 +1,7 @@
 package cn.yingye.scan;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -25,13 +26,18 @@ final class ScanCopy {
   }
 
   static String copyTitle(Library lib, String original) {
-    String label = "扫描件 · " + original;
+    return copyTitle(lib, original, "扫描件");
+  }
+
+  private static String copyTitle(Library lib, String original, String prefix) {
+    String label = prefix + " · " + original;
     Set<String> taken = new HashSet<>();
     for (File folder : Library.dirs(lib.base))
       taken.add(Library.read(new File(folder, "title"), ""));
     if (!taken.contains(label)) return label;
     for (int i = 2; ; i++)
-      if (!taken.contains("扫描件 " + i + " · " + original)) return "扫描件 " + i + " · " + original;
+      if (!taken.contains(prefix + " " + i + " · " + original))
+        return prefix + " " + i + " · " + original;
   }
 
   static String name(int style) {
@@ -161,13 +167,135 @@ final class ScanCopy {
       AtomicBoolean stop,
       Update update)
       throws IOException {
+    return build(lib, title, pages, style, crop, stop, update, 0, null);
+  }
+
+  static File restore(
+      Library lib,
+      String title,
+      List<Library.Page> pages,
+      double aspect,
+      AtomicBoolean stop,
+      Update update)
+      throws IOException {
+    return restore(lib, title, pages, aspect, null, stop, update);
+  }
+
+  static File restore(
+      Library lib,
+      String title,
+      List<Library.Page> pages,
+      double aspect,
+      BitSet selected,
+      AtomicBoolean stop,
+      Update update)
+      throws IOException {
+    if (selected != null && (selected.isEmpty() || selected.length() > pages.size()))
+      throw new IOException("请检查修复页码");
+    return build(
+        lib, title, pages, Vision.HD, null, stop, update, Formats.validate(aspect), selected);
+  }
+
+  static String ranges(BitSet selected) {
+    StringBuilder text = new StringBuilder();
+    for (int i = selected.nextSetBit(0); i >= 0; ) {
+      int next = selected.nextClearBit(i);
+      if (text.length() > 0) text.append(',');
+      text.append(i + 1);
+      if (next > i + 1) text.append('-').append(next);
+      i = selected.nextSetBit(next);
+    }
+    return text.toString();
+  }
+
+  static boolean suspect(ScreenFinder detector, File source, int rotation, Quad old, double ratio)
+      throws IOException {
+    if (old == null || !old.valid()) return true;
+    // Keep a usable preview for smaller camera modes and imported pictures.
+    // Avoid full-size decodes when checking many 12 MP originals.
+    BitmapFactory.Options bounds = new BitmapFactory.Options();
+    bounds.inJustDecodeBounds = true;
+    BitmapFactory.decodeFile(source.getAbsolutePath(), bounds);
+    int edge = Math.max(bounds.outWidth, bounds.outHeight);
+    int flags =
+        edge >= 2400 || edge <= 0
+            ? Imgcodecs.IMREAD_REDUCED_GRAYSCALE_8
+            : edge >= 1200
+                ? Imgcodecs.IMREAD_REDUCED_GRAYSCALE_4
+                : edge >= 600 ? Imgcodecs.IMREAD_REDUCED_GRAYSCALE_2 : Imgcodecs.IMREAD_GRAYSCALE;
+    Mat reduced =
+        Imgcodecs.imread(source.getAbsolutePath(), flags | Imgcodecs.IMREAD_IGNORE_ORIENTATION);
+    Mat upright = new Mat();
+    try {
+      if (reduced.empty()) throw new IOException("无法读取原图");
+      Vision.upright(reduced, upright, rotation);
+      ScreenSurface.Match m = detector.surface(upright, true, null, ratio);
+      if (m == null) return false;
+      Quad q = m.q;
+      if (m.near && old.area() < .985 && old.diff(q) > .035) return true;
+      return old.diff(q) > .095
+          || old.area() < .77 * q.area()
+          || (old.diff(q) > .047 && !old.encloses(q, .028));
+    } finally {
+      reduced.release();
+      upright.release();
+    }
+  }
+
+  // Inspection never writes to the library. The user can edit the suggested
+  // range or cancel the dialog before creating a separate book.
+  static BitSet inspect(List<Library.Page> pages, double ratio, AtomicBoolean stop, Update update)
+      throws IOException {
+    Vision.load();
+    BitSet flagged = new BitSet();
+    try (ScreenFinder detector = new ScreenFinder()) {
+      for (int i = 0; i < pages.size(); i++) {
+        if (stop.get()) throw new InterruptedIOException();
+        Library.Page page = pages.get(i);
+        if (page.review
+            || (!page.partial
+                && page.mode < COLOR
+                && page.q != null
+                && page.q.area() < .999
+                && suspect(detector, page.raw, page.rotation, page.q, ratio))) flagged.set(i);
+        update.done(i + 1);
+      }
+    }
+    return flagged;
+  }
+
+  private static void keepPage(Library.Page page, Library.Page dest) throws IOException {
+    // JPEG slots are immutable. Metadata is independent even on filesystems
+    // where hard links are available. Editing either book replaces its slot.
+    Library.linkOrCopy(page.raw, dest.raw);
+    Library.linkOrCopy(page.image(), new File(dest.dir, page.image().getName()));
+    Library.linkOrCopy(page.thumb(), new File(dest.dir, page.thumb().getName()));
+    Files.copy(page.meta.toPath(), dest.meta.toPath());
+    for (int j = 0; j < 2; j++) {
+      File layer = Depth.extra(page.raw, j);
+      if (layer.isFile()) Library.linkOrCopy(layer, Depth.extra(dest.raw, j));
+    }
+  }
+
+  private static File build(
+      Library lib,
+      String title,
+      List<Library.Page> pages,
+      int style,
+      Quad crop,
+      AtomicBoolean stop,
+      Update update,
+      double aspect,
+      BitSet selected)
+      throws IOException {
+    boolean restore = aspect > 0;
     if (pages.isEmpty()) throw new IOException("未选中页面");
     String id = Library.id();
     File stage = new File(lib.base, ".convert-" + id), out = new File(lib.base, id);
     if (!stage.mkdir()) throw new IOException("无法创建扫描副本");
     try {
       Library.Book b = new Library.Book(stage);
-      b.rename(copyTitle(lib, title));
+      b.rename(copyTitle(lib, title, restore ? "重新找边" : "扫描件"));
       int count = 0;
       for (Library.Page p : pages) {
         if (stop.get()) throw new InterruptedIOException();
@@ -176,10 +304,28 @@ final class ScanCopy {
           throw new IOException("存储空间不足");
         Library.Page item = new Library.Page(new File(stage, Library.id()));
         // Immutable JPEG snapshots. The application always replaces, never edits in place.
-        Library.linkOrCopy(p.image(), item.raw);
-        item.screen = false;
-        item.automatic = false;
-        item.render(crop, false, style, 0, false);
+        if (restore && selected != null && !selected.get(count)) {
+          keepPage(p, item);
+          item = new Library.Page(item.dir);
+          if (!item.ready()) throw new IOException("未选页复制失败");
+        } else if (restore) {
+          if (!p.raw.isFile()) throw new IOException("缺少原图");
+          Library.linkOrCopy(p.raw, item.raw);
+          item.rotation = p.rotation;
+          item.ratio = aspect;
+          for (int j = 0; j < 2; j++) {
+            File aux = Depth.extra(p.raw, j);
+            if (aux.isFile()) Library.linkOrCopy(aux, Depth.extra(item.raw, j));
+          }
+          // Never feed the old cropped result or its coordinates back into detection.
+          // Keep an unresolved full photo and label visibly clipped captures separately.
+          item.render(null, true, p.mode == Vision.DEPTH ? Vision.DEPTH : Vision.HD, p.turns, true);
+        } else {
+          Library.linkOrCopy(p.image(), item.raw);
+          item.screen = false;
+          item.automatic = false;
+          item.render(crop, false, style, 0, false);
+        }
         b.pages.add(item);
         update.done(++count);
       }

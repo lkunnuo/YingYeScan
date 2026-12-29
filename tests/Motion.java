@@ -22,10 +22,10 @@ public final class Motion {
           String[] p = line.split(" ");
           long now = 10000 + (total++) * 100L;
           Mat frame = Imgcodecs.imread(p[0] + ".jpg", 0);
-          Quad q = f.find(frame, true, shown);
-          if (q == null) {
+          Quad q = f.track(frame, true, shown, Quad.PHONE);
+          if (!f.complete(q)) {
+            g.missed(frame, now);
             frame.release();
-            g.reset();
             shown = null;
             continue;
           }
@@ -35,7 +35,7 @@ public final class Motion {
           int state = g.update(s, q, now, false, 500);
           System.out.printf(
               Locale.US,
-              "sample %s %s %s %.2f %.2f %.2f %.2f %.3f %d %d %d %.3f%n",
+              "sample %s %s %s %.2f %.2f %.2f %.2f %.3f %d %d %d %.3f %.3f%n",
               p[0],
               p[1],
               p[2],
@@ -47,7 +47,8 @@ public final class Motion {
               state,
               s.gap,
               s.missing,
-              s.offset(g.last));
+              s.offset(g.last),
+              s.localChange(g.last));
           if (state == TurnGate.READY && now - last >= 820) {
             order.append(p[1]);
             if (!p[2].equals("still") && !p[2].equals("band"))

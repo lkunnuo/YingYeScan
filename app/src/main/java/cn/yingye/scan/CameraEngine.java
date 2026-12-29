@@ -102,6 +102,11 @@ final class CameraEngine {
   private MeteringRectangle[] focusBox;
   private volatile boolean closed, streaming, auto, phone, focusLock;
   private volatile int mode, delay, ev, shutter;
+  volatile boolean checkOcclusion = true, allowPartial;
+  private volatile boolean smart;
+  private volatile double inferred;
+  private volatile boolean reliable;
+  private volatile int configId;
   private volatile double ratio = Quad.PHONE;
   private volatile Integer afState;
   private volatile Float focusValue;
@@ -124,7 +129,8 @@ final class CameraEngine {
   private TurnGate gate;
   private Mat upright;
   private int missed;
-  private long lastRun, lastMeterAt;
+  private long lastRun, lastMeterAt, nextDetailFocus;
+  private double meterArea;
   private double meterX = .5, meterY = .5;
   private int meterEpoch;
   private long begin;
@@ -544,21 +550,21 @@ final class CameraEngine {
         });
   }
 
-  void screen(boolean value, double shape) {
+  void screen(boolean value, double shape, boolean adaptive) {
+    smart = adaptive;
+    inferred = 0;
+    reliable = false;
     ratio = shape;
     phone = value;
+    locked = null;
+    shown = null;
+    latest = null;
+    configId++;
     analysis.post(
         () -> {
           if (gate != null) gate.clear();
         });
     cam.post(this::repeat);
-    locked = null;
-    shown = null;
-    latest = null;
-    analysis.post(
-        () -> {
-          if (gate != null) gate.reset();
-        });
   }
 
   void automatic(boolean value) {
@@ -574,7 +580,12 @@ final class CameraEngine {
   }
 
   void fixed(Quad q) {
+    reliable = false;
+    // A manual lock must never inherit an off-sensor warp.
+    if (q != null && q.projection != null) q = new Quad(q.p);
     locked = CameraProfile.map(q, previewRatio, analysisRatio, sensorRatio);
+    if (smart) inferred = Formats.infer(locked, analysisRatio, 1);
+    configId++;
     analysis.post(
         () -> {
           if (gate != null) gate.reset();
@@ -644,13 +655,15 @@ final class CameraEngine {
   }
 
   // Shift the AF window toward the more distant (foreshortened) side.
-  static double[] aim(Quad q) {
-    double top = q.length(0, 3, 4),
-        right = q.length(1, 3, 4),
-        bottom = q.length(2, 3, 4),
-        left = q.length(3, 3, 4);
+  static double[] aim(Quad q, double aspect, int region) {
+    double top = q.length(0, aspect, 1),
+        right = q.length(1, aspect, 1),
+        bottom = q.length(2, aspect, 1),
+        left = q.length(3, aspect, 1);
     double u = .5 + Math.max(-.155, Math.min(.155, .53 * Math.log(left / right)));
     double v = .5 + Math.max(-.155, Math.min(.155, .53 * Math.log(top / bottom)));
+    if (region == 0 || region == 2) v = region == 0 ? .25 : .75;
+    if (region == 3 || region == 5) u = region == 3 ? .25 : .75;
     double[] a = new double[2];
     double[] weight = {(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v};
     for (int i = 0; i < 4; i++) {
@@ -660,11 +673,11 @@ final class CameraEngine {
     return a;
   }
 
-  private void send(Quad q, String note, boolean ready) {
+  private void send(Quad q, String note, boolean ready, int config) {
     boolean fixed = locked != null;
     ui.post(
         () -> {
-          if (!closed)
+          if (!closed && config == configId)
             listener.state(
                 this,
                 CameraProfile.map(q, analysisRatio, previewRatio, sensorRatio),
@@ -714,8 +727,15 @@ final class CameraEngine {
       } finally {
         sensor.release();
       }
+      int config = configId;
       Quad fixed = locked;
-      Quad q = fixed != null ? fixed : finder.find(upright, phone, shown, ratio);
+      Quad q =
+          fixed != null
+              ? fixed
+              : finder.track(upright, phone && !smart, shown, smart ? Formats.SMART : ratio);
+      if (config != configId) return;
+      boolean partial = fixed == null && finder.visibleOnly();
+      boolean complete = fixed != null || finder.complete(q) || (partial && allowPartial);
       analyzed++;
       if (q != null) detected++;
       workTime += SystemClock.elapsedRealtime() - now;
@@ -733,35 +753,66 @@ final class CameraEngine {
         workTime = 0;
         lastAnalysisStats = now;
       }
-      if (q == null) {
+      boolean clipped =
+          complete
+              && (!CameraProfile.fits(q, analysisRatio, photoRatio, sensorRatio)
+                  || !CameraProfile.fits(q, analysisRatio, previewRatio, sensorRatio));
+      if (q == null || !complete || clipped) {
+        reliable = false;
         missed++;
-        gate.reset();
+        gate.missed(upright, now);
         if (missed >= 3) {
           shown = null;
           latest = null;
         }
-        send(shown, phone ? "让屏幕四边完整入镜" : "让纸张四边完整入镜", false);
+        if (partial) {
+          shown = null;
+          latest = null;
+          inferred = 0;
+        }
+        send(
+            q != null ? q : shown,
+            partial && !allowPartial
+                ? (finder.closeUp() ? "距离过近，请后退拍全屏" : "屏幕没拍全，请留出边距")
+                : clipped
+                    ? "请稍微退后，让四边都能拍全"
+                    : smart ? "请让四边入镜，或点锁框手动调整" : phone ? "寻找完整屏幕，可点锁框手调" : "让纸张四边完整入镜",
+            false,
+            config);
         return;
       }
       if (fixed == null && q.diff(shown) < .024)
         q = shown.blend(q, q.diff(shown) < .006 ? .19 : .63);
+      if (partial && smart) inferred = 0;
+      else if (smart && (inferred == 0 || q.diff(shown) > .04))
+        inferred = Formats.infer(q, upright.cols(), upright.rows());
       shown = q;
+      reliable = true;
       missed = 0;
       detectedAt = now;
       if (!busy.get()
           && !focusLock
           && now > afHoldUntil
           && now - lastMeterAt > 1500
-          && (lastMeterAt == 0 || Math.hypot(q.cx() - meterX, q.cy() - meterY) > .096)) {
+          && (lastMeterAt == 0
+              || Math.hypot(q.cx() - meterX, q.cy() - meterY) > .096
+              || q.area() > 1.32 * meterArea
+              || q.area() < .76 * meterArea)) {
         lastMeterAt = now;
         meterX = q.cx();
         meterY = q.cy();
+        meterArea = q.area();
         Quad previewQ = CameraProfile.map(q, analysisRatio, previewRatio, sensorRatio);
-        double[] focusPoint = aim(previewQ);
+        double[] focusPoint = aim(previewQ, previewRatio, -1);
         double u = focusPoint[0], v = focusPoint[1];
-        cam.post(() -> meter(u, v, false));
+        cam.post(
+            () -> {
+              if (config == configId && !focusLock && !busy.get() && now > afHoldUntil)
+                meter(u, v, false);
+            });
       }
       TurnGate.Sample sample = gate.read(upright, q);
+      if (config != configId) return;
       latest = sample;
       Integer af = afState;
       boolean focusing =
@@ -770,20 +821,54 @@ final class CameraEngine {
                   || af != null
                       && (af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
                           || af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN));
-      boolean dim = sample.avg < 13;
+      boolean dim = sample.dark();
+      gate.checkOcclusion = auto && checkOcclusion;
       int state = gate.update(sample, q, now, focusing, delay);
+      // A sharp near edge can hide defocus at the far end. Offer one extra
+      // metering attempt, while respecting touch focus and manual locks.
+      if (auto
+          && state == TurnGate.READY
+          && !dim
+          && !focusLock
+          && hasAF
+          && canTrigger
+          && !busy.get()
+          && mode != Vision.FAST
+          && now > afHoldUntil
+          && now >= nextDetailFocus) {
+        int region = gate.softRegion(sample);
+        if (region >= 0) {
+          nextDetailFocus = now + 5500;
+          Quad previewQ = CameraProfile.map(q, analysisRatio, previewRatio, sensorRatio);
+          double[] point = aim(previewQ, previewRatio, region);
+          cam.post(
+              () -> {
+                if (config == configId && auto && !focusLock && !busy.get() && now > afHoldUntil)
+                  meter(point[0], point[1], true);
+              });
+          gate.reset();
+          send(q, "正在对焦", false, config);
+          return;
+        }
+      }
       String note;
       if (busy.get()) note = mode == Vision.DEPTH ? "景深拍摄中，请勿移动" : "正在拍摄";
       else if (auto && !listener.space()) note = "后台处理中，请稍候";
       else if (dim) note = "画面太暗，请提高屏幕亮度";
       else if (focusing) note = "正在对焦";
       else if (state == TurnGate.SAME && auto) note = "已拍摄，翻页继续";
-      else if (state == TurnGate.BLOCKED) note = "边缘被遮挡，请移开手指";
+      else if (state == TurnGate.BLOCKED && auto) note = "边缘可能受挡，可手动拍摄";
       else if (state == TurnGate.REALIGN) note = "选框变化，请保持稳定";
       else if (state == TurnGate.BLUR) note = "点按文字重新对焦";
       else if (state == TurnGate.READY || state == TurnGate.SAME)
         note = auto ? "保持稳定" : focusLock ? "焦距已锁定，可拍摄" : "已就绪，按快门拍摄";
-      else note = auto ? "请保持稳定" : "已找到边缘";
+      else note = auto ? "请保持稳定" : smart ? (inferred > 0 ? "已找到手机屏幕" : "已找到文档边缘") : "已找到边缘";
+      if (partial
+          && !busy.get()
+          && !dim
+          && !focusing
+          && (state == TurnGate.READY || state == TurnGate.WAIT || state == TurnGate.MOVING))
+        note = auto ? "局部连拍 · 只保存可见区域" : "仅拍到局部，后退可拍全屏";
       if (auto
           && state == TurnGate.READY
           && !dim
@@ -792,13 +877,17 @@ final class CameraEngine {
           && !busy.get()) {
         if (capture(true)) note = "正在拍摄";
       }
-      send(q, note, !dim && !focusing && (state == TurnGate.READY || state == TurnGate.SAME));
+      send(
+          q,
+          note,
+          !dim && !focusing && (state == TurnGate.READY || state == TurnGate.SAME),
+          config);
     } catch (IllegalStateException e) {
       if (!closed) Log.w(TAG, "reader", e);
     } catch (Exception e) {
       if (!closed) {
         Log.e(TAG, "analysis", e);
-        send(null, "识别中断，可手动拍摄", false);
+        send(null, "识别中断，可手动拍摄", false, configId);
       }
     }
   }
@@ -811,17 +900,22 @@ final class CameraEngine {
         || !busy.compareAndSet(false, true)) return false;
     long now = SystemClock.elapsedRealtime();
     Quad fixed = locked;
-    Quad q = fixed != null ? fixed : now - detectedAt < 320 ? shown : null;
+    Quad q = fixed != null ? fixed : reliable && now - detectedAt < 320 ? shown : null;
+    if (fromAuto && q == null) {
+      busy.set(false);
+      return false;
+    }
+    double guessed = smart && q != null ? inferred : 0;
     Shot shot =
         new Shot(
             CameraProfile.map(q, analysisRatio, photoRatio, sensorRatio),
             rotation,
             mode == Vision.DEPTH && !depthAvailable() ? Vision.HD : mode,
-            phone,
+            smart ? guessed > 0 : phone,
             fixed == null,
             fromAuto,
             latest);
-    shot.ratio = ratio;
+    shot.ratio = guessed > 0 ? guessed : smart && fixed == null ? Formats.SMART : ratio;
     lastShot = now;
     cam.post(
         () -> {

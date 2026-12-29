@@ -2,7 +2,7 @@
 import pymupdf
 
 for stem, expected in {
-    "example": 3, "a4": 3, "longscan": 60, "stress": 120,
+    "example": 3, "a4": 3, "longscan": 100, "stress": 200,
     "scancopy-5": 3, "scancopy-6": 3, "scancopy-7": 3,
 }.items():
     with pymupdf.open(stem + ".pdf") as document:

@@ -12,6 +12,50 @@ public class Bench {
     System.load(dir + "/libopencv_java4.so");
     Core.setNumThreads(2);
     Vision.loaded = true;
+    if (args.length > 0 && args[0].equals("surface")) {
+      SurfaceTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("objects")) {
+      ObjectTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("focus")) {
+      FocusTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("series")) {
+      SeriesTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("content")) {
+      ContentTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("borders")) {
+      BorderTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("active")) {
+      ActiveBookTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("restore")) {
+      RestoreTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("themes")) {
+      ThemeTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("night")) {
+      NightTest.run();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("occlusion")) {
+      OcclusionTest.run();
+      return;
+    }
     if (args.length > 0 && args[0].equals("geometry")) {
       GeometryTest.run();
       return;

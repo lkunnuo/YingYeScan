@@ -16,7 +16,7 @@ class Stress {
       BitmapFactory.decodeFile(f.getPath(), o);
       images[i] = new PdfStream.Image(f, o.outWidth, o.outHeight);
     }
-    for (int k = 0; k < 120; k++) pages.add(images[k % 2]);
+    for (int k = 0; k < 200; k++) pages.add(images[k % 2]);
     long start = System.currentTimeMillis();
     try (FileOutputStream out = new FileOutputStream("stress.pdf")) {
       PdfStream.export(out, pages, false, null);

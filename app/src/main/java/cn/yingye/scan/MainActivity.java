@@ -38,6 +38,12 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
   private static final int[] SHUTTER = {0, 50, 60, 100, 120, 240};
   private int scene = SCAN, mode, ev, wait, shutter;
   private double targetRatio, previewRatio = .75;
+  private boolean smart, checkOcclusion, allowPartial;
+  private TextView objectButton;
+  private TextView captureHelp;
+  private LinearLayout paperSuggestion;
+  private boolean suggested, inheritedPaper;
+  private int screenFrames;
   private boolean compatibility, lowMemory;
   private String cameraDescription = "自动选择后置主摄";
   private int previewRotation;
@@ -217,6 +223,11 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
     lowMemory = am.isLowRamDevice() || am.getMemoryClass() <= 128;
     screen = prefs.getBoolean("phone", true);
+    smart = prefs.getBoolean("smart", !prefs.contains("phone"));
+    inheritedPaper = !screen && !prefs.contains("smart");
+    suggested = prefs.getBoolean("paperSuggestionSeen", false);
+    checkOcclusion = prefs.getBoolean("guard", true);
+    allowPartial = prefs.getBoolean("partialBurst", false);
     mode = prefs.getInt("style", Vision.HD);
     wait = prefs.getInt("wait", 1);
     ev = prefs.getInt("ev", 0);
@@ -277,6 +288,9 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     documentTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
     click(documentTitle, this::books);
     add(header, documentTitle, 0, 44, 1);
+    objectButton = pill("", 13, MINT, 0xff194039, this::chooseObject);
+    add(header, objectButton, W, 33, 0);
+    gap(header, 5, 0);
     style = pill("", 13, MINT, SOFT, this::chooseMode);
     add(header, style, W, 33, 0);
     updateStyle();
@@ -312,6 +326,19 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     window.addView(texture);
     overlay = new Frame(this);
     window.addView(overlay);
+    overlay.startAdjust =
+        () -> {
+          if (camera == null || !camera.locked() || camera.shooting()) return false;
+          pauseAuto();
+          return true;
+        };
+    overlay.adjust =
+        q -> {
+          if (camera == null || !camera.locked() || camera.shooting()) return;
+          camera.fixed(q);
+          corners = q;
+          tip("已调整选框，点解框恢复跟踪");
+        };
     overlay.listener =
         (x, y) -> {
           if (camera != null && !camera.shooting()) {
@@ -369,7 +396,7 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     empty.tint(FAINT);
     place(tray, empty, 40, 40, Gravity.CENTER, 0, 0);
     thumbnail = new ImageView(this);
-    thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+    thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
     tray.addView(thumbnail);
     count = label("", 12, INK, true);
     count.setBackground(bg(MINT, 9));
@@ -379,8 +406,28 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     place(bottom, shutterIcon, 84, 84, Gravity.CENTER, 0, 0);
     TextView done = pill("完成", 15, INK, MINT, this::grid);
     place(bottom, done, 64, 44, Gravity.END | Gravity.CENTER_VERTICAL, 23, 0);
-    TextView foot = label("轻点画面对焦   ·   音量键拍摄", 12, FAINT, false);
-    add(root, foot, F, 31, 0);
+    captureHelp = label("轻点画面对焦   ·   音量键拍摄", 12, FAINT, false);
+    add(root, captureHelp, F, 34, 0);
+    paperSuggestion = layout(false);
+    screenFrames = 0;
+    add(
+        paperSuggestion,
+        pill(
+            "拍手机屏幕，点此切到智能识别",
+            12,
+            MINT,
+            0xff194039,
+            () -> {
+              if (camera != null && camera.shooting()) return;
+              pauseAuto();
+              changeObject(true, true, targetRatio);
+            }),
+        0,
+        34,
+        1);
+    add(paperSuggestion, pill("忽略", 12, FAINT, INK, this::dismissSuggestion), 62, 34, 0);
+    paperSuggestion.setVisibility(View.GONE);
+    add(root, paperSuggestion, F, 34, 0);
     gap(root, 0, 6);
     present(root);
     refreshTray();
@@ -447,7 +494,9 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
             ev,
             shutter,
             compatibility);
-    camera.screen(screen, targetRatio);
+    camera.screen(screen, targetRatio, smart);
+    camera.checkOcclusion = checkOcclusion;
+    camera.allowPartial = allowPartial;
     camera.start();
     auto = false;
     showAuto();
@@ -499,10 +548,26 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
   }
 
   public void state(CameraEngine source, Quad q, String note, boolean ready, boolean locked) {
-    if (camera != source || scene != SCAN) return;
+    if (camera != source || scene != SCAN || overlay.drag >= 0 || locked != source.locked()) return;
     corners = q;
     restarts = 0;
+    overlay.focusing = note.equals("正在对焦");
     overlay.outline(q, ready, locked);
+    // Upgrades may intentionally retain paper mode. Offer a single optional
+    // switch outside the viewfinder instead of changing the chosen mode.
+    if (!suggested) {
+      if (!smart
+          && !screen
+          && !locked
+          && (inheritedPaper || (ready && Formats.infer(q, previewRatio, 1) > 0))) screenFrames++;
+      else screenFrames = 0;
+      if (screenFrames >= 3) {
+        captureHelp.setVisibility(View.GONE);
+        paperSuggestion.setVisibility(View.VISIBLE);
+        suggested = true;
+        prefs.edit().putBoolean("paperSuggestionSeen", true).apply();
+      }
+    }
     if (SystemClock.elapsedRealtime() > statusUntil) {
       if (!TextUtils.equals(status.getText(), note)) status.setText(note);
       status.setTextColor(ready ? MINT : WHITE);
@@ -584,7 +649,7 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
       return;
     }
 
-    if (!camera.capture(false)) tip("相机准备中");
+    if (overlay.drag < 0 && !camera.capture(false)) tip("相机准备中");
   }
 
   private boolean canLeave() {
@@ -609,7 +674,7 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     auto = !auto;
     camera.automatic(auto);
     showAuto();
-    tip(auto ? "画面稳定后自动拍摄" : "已停止自动连拍");
+    tip(auto ? (allowPartial ? "局部连拍已开启" : "画面稳定后自动拍摄") : "已停止自动连拍");
   }
 
   private void toggleFocus() {
@@ -625,14 +690,20 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
   }
 
   private void toggleFrame() {
-    if (camera == null) return;
+    if (camera == null || camera.shooting()) return;
     if (camera.locked()) {
       camera.fixed(null);
       tip("恢复自动识别");
-    } else if (corners != null) {
+    } else {
+      pauseAuto();
+      if (corners == null) {
+        double half = Math.min(.43, .43 * (screen ? targetRatio : .707) / previewRatio);
+        corners = new Quad(.5 - half, .07, .5 + half, .07, .5 + half, .93, .5 - half, .93);
+      }
       camera.fixed(corners);
-      tip("已固定选框，请保持机位");
-    } else tip("先让相机识别四条边");
+      overlay.outline(corners, false, true);
+      tip("已锁框，可拖动四角调整");
+    }
   }
 
   private void updateStyle() {
@@ -640,13 +711,16 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
         mode == Vision.DEPTH && camera != null && !camera.depthAvailable()
             ? "单帧高清"
             : Vision.MODES[mode];
-    style.setText((screen ? "屏幕" : "纸张") + "   ·   " + text + "  ▾");
+    objectButton.setText(
+        (smart ? "智能" : screen ? Formats.label(true, targetRatio, true) : "纸张") + " ▾");
+    style.setText(text + " ▾");
   }
 
   private void apply() {
     prefs
         .edit()
         .putBoolean("phone", screen)
+        .putBoolean("smart", smart)
         .putFloat("targetRatio", (float) targetRatio)
         .putInt("style", mode)
         .putInt("wait", wait)
@@ -658,6 +732,54 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
 
   private void pauseAuto() {
     if (auto && camera != null) toggleAuto();
+  }
+
+  private void dismissSuggestion() {
+    if (paperSuggestion != null) {
+      paperSuggestion.setVisibility(View.GONE);
+      captureHelp.setVisibility(View.VISIBLE);
+    }
+    screenFrames = 0;
+  }
+
+  private void changeObject(boolean adaptive, boolean isPhone, double ratio) {
+    dismissSuggestion();
+    inheritedPaper = false;
+    smart = adaptive;
+    screen = isPhone;
+    targetRatio = ratio;
+    corners = null;
+    if (camera != null) camera.screen(screen, targetRatio, smart);
+    apply();
+    tip(smart ? "智能识别屏幕和纸张" : Formats.label(screen, targetRatio, false));
+  }
+
+  private void chooseObject() {
+    if (!canLeave()) return;
+    pauseAuto();
+    choose(
+        "扫描对象",
+        new String[] {"智能识别", "iPhone Air", "iPhone 17 Pro Max", "其他屏幕或平板", "纸张 / 自由比例"},
+        new String[] {
+          "按画面形状区分长屏和文档",
+          "1260 × 2736 · 黑白页面通用",
+          "1320 × 2868 · 黑白页面通用",
+          "常见比例或自定义分辨率",
+          "按四角取景，不固定比例"
+        },
+        smart
+            ? 0
+            : !screen
+                ? 4
+                : Math.abs(targetRatio - Formats.AIR) < .00001
+                    ? 1
+                    : Math.abs(targetRatio - Quad.PHONE) < .00001 ? 2 : 3,
+        i -> {
+          if (i == 3)
+            chooseRatio(screen, targetRatio, (phone, shape) -> changeObject(false, phone, shape));
+          else
+            changeObject(i == 0, i != 4, i == 1 ? Formats.AIR : i == 2 ? Quad.PHONE : targetRatio);
+        });
   }
 
   private void chooseMode() {
@@ -788,15 +910,19 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
   private void settings() {
     if (!canLeave()) return;
     pauseAuto();
-    String[] names = {"扫描对象", "连拍稳定时间", "曝光补偿", "防条纹快门", "拍摄兼容性", "拍摄小贴士", "关于映页"};
+    String[] names = {
+      "扫描对象", "连拍稳定时间", "曝光补偿", "防条纹快门", "拍摄兼容性", "拍摄小贴士", "关于映页", "连拍遮挡检测", "近拍缺边时"
+    };
     String[] desc = {
-      Formats.label(screen, targetRatio, false),
+      smart ? "智能识别" : Formats.label(screen, targetRatio, false),
       SPEEDS[wait],
       String.format(Locale.US, "%+.1f EV", ev / 6.),
       shutter == 0 ? "自动曝光" : "1/" + shutter + " 秒 · 固定曝光",
       cameraDescription,
       "斜拍、锁框、对焦与翻页",
-      "1.2.0  ·  本机处理  ·  开源许可"
+      "1.3.1  ·  本机处理  ·  开源许可",
+      checkOcclusion ? "已开启 · 检查是否有物体跨过边框" : "已关闭 · 仍检查稳定性和清晰度",
+      allowPartial ? "允许局部连拍 · 保存可见区域" : "等待四边入镜 · 手动快门仍可用"
     };
     choose(
         "拍摄设置",
@@ -806,16 +932,7 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
         i -> {
           switch (i) {
             case 0:
-              chooseRatio(
-                  screen,
-                  targetRatio,
-                  (isPhone, shape) -> {
-                    screen = isPhone;
-                    targetRatio = shape;
-                    if (camera != null) camera.screen(screen, targetRatio);
-                    apply();
-                    tip(Formats.label(screen, targetRatio, false));
-                  });
+              chooseObject();
               break;
             case 1:
               choose(
@@ -881,19 +998,46 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
                         350);
                   });
               break;
+            case 8:
+              choose(
+                  "近拍缺边时",
+                  new String[] {"等待四边入镜", "允许局部连拍"},
+                  new String[] {"自动连拍等画面拍全，手动快门可拍局部", "只校正画面内的内容，缺失部分无法恢复"},
+                  allowPartial ? 1 : 0,
+                  k -> {
+                    allowPartial = k == 1;
+                    prefs.edit().putBoolean("partialBurst", allowPartial).apply();
+                    if (camera != null) camera.allowPartial = allowPartial;
+                    tip(allowPartial ? "允许局部连拍" : "连拍将等待四边入镜");
+                  });
+              break;
+            case 7:
+              choose(
+                  "连拍遮挡检测",
+                  new String[] {"开启", "关闭"},
+                  new String[] {"检测持续跨过屏幕边框的遮挡", "翻拍复杂照片时可关闭，手动快门始终可用"},
+                  checkOcclusion ? 0 : 1,
+                  k -> {
+                    checkOcclusion = k == 0;
+                    prefs.edit().putBoolean("guard", checkOcclusion).apply();
+                    if (camera != null) camera.checkOcclusion = checkOcclusion;
+                    tip(checkOcclusion ? "已开启遮挡检测" : "已关闭遮挡检测");
+                  });
+              break;
             case 5:
               dialog()
                   .setTitle("斜拍清晰的小技巧")
                   .setMessage(
-                      "让四边完整入镜，尽量让屏幕占满画面。轻点远端靠中间的一行小字，确认清楚再锁焦。\n\n"
-                          + "固定机位可以锁框。移动任一手机后请解框并重新对焦。出现彩纹时稍微改变距离，有横条时试用防条纹快门。\n\n"
-                          + "点自动连拍，再逐页翻动。相似页面可能被当成同一页，可按音量键补拍。误框时在完成页手动调整四角。")
+                      "让四边都留出一点空隙。出现缺边提示时先后退，或到设置允许局部连拍。轻点远端靠中间的一行小字，确认清楚再锁焦。\n\n"
+                          + "拍手机请点顶部的扫描对象，选择智能识别或被拍手机的型号。黑底页面可直接锁框，拖动四角调整。移动任一手机后请解框并重新对焦。\n\n"
+                          + "连拍时等翻页结束再移动。出现彩纹时稍微改变距离，有横条时试用防条纹快门。遇到遮挡误判可手动拍摄，或在设置中关闭连拍遮挡检测。\n\n"
+                          + "旧文档点「重找边」后可自动筛选疑似错框页，生成副本。标注「局部」的页面未拍全，缺失内容需补拍。")
                   .setPositiveButton("知道了", null)
                   .show();
               break;
             case 6:
               dialog()
-                  .setTitle("映页扫描 1.2.0")
+                  .setTitle("映页扫描 1.3.1")
                   .setMessage(
                       "Android 8.0 及以上 · "
                           + Build.SUPPORTED_ABIS[0]
@@ -1364,6 +1508,10 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     gridSub = label("", 13, FAINT, false);
     gridSub.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
     add(sub, gridSub, 0, F, 1);
+    if (!book.pages.isEmpty()) {
+      add(sub, pill("重找边", 13, MINT, 0xff194039, this::restorePages), W, 32, 0);
+      gap(sub, 6, 0);
+    }
     add(sub, pill("导入 ▾", 13, MINT, SOFT, this::importPhoto), W, 32, 0);
     gridText();
     GridView gv = new GridView(this);
@@ -1417,14 +1565,222 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
     present(root);
   }
 
+  private void restorePages() {
+    if (exporting || book.pages.isEmpty()) return;
+    if (book.busy() || book.readyCount() != book.pages.size()) {
+      toast("请先完成待处理页面");
+      return;
+    }
+    LinearLayout panel = layout(true);
+    panel.setPadding(d(20), d(8), d(20), 0);
+    TextView details = label("从原图重新定位屏幕，生成高清副本。原文档不变，拍摄时缺失的部分无法补回。", 14, WHITE, false);
+    details.setSingleLine(false);
+    details.setGravity(Gravity.START);
+    add(panel, details, F, W, 0);
+    gap(panel, 0, 12);
+    double[] aspect = {targetRatio};
+    TextView target = pill(Formats.label(true, aspect[0], false) + "  ▾", 14, MINT, SOFT, () -> {});
+    click(
+        target,
+        () ->
+            chooseRatio(
+                true,
+                aspect[0],
+                (phone, ratio) -> {
+                  if (!phone) {
+                    toast("重找边用于屏幕，请选择设备比例");
+                    return;
+                  }
+                  aspect[0] = ratio;
+                  target.setText(Formats.label(true, ratio, false) + "  ▾");
+                }));
+    add(panel, target, F, 44, 0);
+    EditText range = new EditText(this);
+    range.setHint("留空选全部，或输入 1-3,5");
+    range.setSingleLine(true);
+    range.setTextSize(15);
+    add(panel, range, F, 55, 0);
+    TextView inspect = pill("自动筛选疑似错框页", 14, MINT, 0xff194039, () -> {});
+    add(panel, inspect, F, 43, 0);
+    CheckBox keep = new CheckBox(this);
+    keep.setText("其余页按原顺序保留");
+    keep.setTextSize(14);
+    keep.setTextColor(WHITE);
+    keep.setButtonTintList(android.content.res.ColorStateList.valueOf(MINT));
+    keep.setChecked(true);
+    add(panel, keep, F, 46, 0);
+    ScrollView scroll = new ScrollView(this);
+    scroll.addView(panel);
+    AlertDialog dlg =
+        dialog()
+            .setTitle("从原图重找边")
+            .setView(scroll)
+            .setPositiveButton("生成副本", null)
+            .setNegativeButton("取消", null)
+            .show();
+    AtomicBoolean stop = new AtomicBoolean();
+    dlg.setOnDismissListener(ignore -> stop.set(true));
+    range.addTextChangedListener(
+        new TextWatcher() {
+          public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+
+          public void onTextChanged(CharSequence text, int start, int before, int count) {}
+
+          public void afterTextChanged(Editable text) {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setText(text.toString().trim().isEmpty() ? "全部生成" : "生成副本");
+          }
+        });
+    click(
+        inspect,
+        () -> {
+          ArrayList<Page> source = new ArrayList<>(book.pages);
+          final double aspectHint = aspect[0];
+          inspect.setEnabled(false);
+          target.setEnabled(false);
+          range.setEnabled(false);
+          range.setError(null);
+          dlg.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+          inspect.setText("检查中  0 / " + source.size());
+          library.render.execute(
+              () -> {
+                try {
+                  BitSet found =
+                      ScanCopy.inspect(
+                          source,
+                          aspectHint,
+                          stop,
+                          count -> {
+                            if (count % 5 == 0)
+                              main.post(
+                                  () -> {
+                                    if (!stop.get())
+                                      inspect.setText("检查中  " + count + " / " + source.size());
+                                  });
+                          });
+                  main.post(
+                      () -> {
+                        if (stop.get() || !dlg.isShowing() || isDestroyed()) return;
+                        if (found.isEmpty()) {
+                          inspect.setText("未找到明显错框，可手动选页");
+                          if (range.length() == 0)
+                            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setText("全部生成");
+                        } else {
+                          range.setText(ScanCopy.ranges(found));
+                          range.setSelection(0);
+                          inspect.setText("已选 " + found.cardinality() + " 页 · 可修改页码");
+                        }
+                      });
+                } catch (Exception | OutOfMemoryError e) {
+                  main.post(
+                      () -> {
+                        if (!stop.get()) inspect.setText("检查中断，请重试或手动选页");
+                      });
+                } finally {
+                  main.post(
+                      () -> {
+                        if (stop.get() || !dlg.isShowing() || isDestroyed()) return;
+                        inspect.setEnabled(true);
+                        target.setEnabled(true);
+                        range.setEnabled(true);
+                        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                      });
+                }
+              });
+        });
+    dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+        .setOnClickListener(
+            v -> {
+              BitSet repair = null;
+              ArrayList<Page> pages = new ArrayList<>();
+              try {
+                String input = range.getText().toString().trim();
+                if (input.isEmpty()) pages.addAll(book.pages);
+                else {
+                  BitSet selection = ScanCopy.parse(input, book.pages.size());
+                  if (keep.isChecked()) {
+                    pages.addAll(book.pages);
+                    repair = selection;
+                  } else {
+                    for (int i = selection.nextSetBit(0); i >= 0; i = selection.nextSetBit(i + 1))
+                      pages.add(book.pages.get(i));
+                  }
+                }
+              } catch (IllegalArgumentException e) {
+                range.setError("请检查页码，当前共 " + book.pages.size() + " 页");
+                return;
+              }
+              dlg.dismiss();
+              startRestore(book.name, pages, aspect[0], repair);
+            });
+  }
+
+  private void startRestore(String title, ArrayList<Page> pages, double aspect, BitSet repair) {
+    cancelProgress("正在从原图重找边");
+    library.render.execute(
+        () -> {
+          try {
+            Vision.load();
+            File out =
+                ScanCopy.restore(
+                    library,
+                    title,
+                    pages,
+                    aspect,
+                    repair,
+                    cancelCopy,
+                    n ->
+                        main.post(
+                            () -> {
+                              if (waitDialog != null && !cancelCopy.get())
+                                waitDialog.setMessage("已完成 " + n + " / " + pages.size() + " 页");
+                            }));
+            main.post(
+                () -> {
+                  endProgress();
+                  if (isDestroyed() || isFinishing()) return;
+                  book = library.open(out);
+                  grid();
+                  int review = 0, partial = 0;
+                  for (Page p : book.pages) {
+                    if (p.review) review++;
+                    if (p.partial) partial++;
+                  }
+                  toast(
+                      review + partial > 0
+                          ? "已生成副本 · "
+                              + (review > 0 ? review + " 页待校边  " : "")
+                              + (partial > 0 ? partial + " 页只拍到局部" : "")
+                          : "已生成高清副本，原文档已保留");
+                });
+          } catch (Exception | OutOfMemoryError e) {
+            Log.w(TAG, "restore", e);
+            main.post(
+                () -> {
+                  endProgress();
+                  if (!isDestroyed()) toast(cancelCopy.get() ? "已取消，原文档未改动" : "重找边失败，请检查原图和存储空间");
+                });
+          }
+        });
+  }
+
   private void gridText() {
     int n = book.pages.size();
     int pending = n - book.readyCount();
+    int reviews = 0, partial = 0;
+    for (Page p : book.pages) {
+      if (p.review) reviews++;
+      if (p.partial) partial++;
+    }
     gridSub.setText(
         "共 "
             + n
             + " 页"
-            + (pending > 0 ? "   ·   " + pending + " 页未完成" : n > 0 ? "   ·   长按管理页面" : ""));
+            + (pending > 0
+                ? "   ·   " + pending + " 页未完成"
+                : reviews > 0
+                    ? " · " + reviews + " 待校边"
+                    : partial > 0 ? " · " + partial + " 局部" : n > 0 ? " · 长按管理" : ""));
   }
 
   private final class PageGrid extends BaseAdapter {
@@ -1458,7 +1814,9 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
       }
       Page p = getItem(pos);
       boolean ok = p.ready();
-      ((TextView) panel.getChildAt(1)).setText("" + (pos + 1));
+      TextView tag = (TextView) panel.getChildAt(1);
+      tag.setText((pos + 1) + (ok && p.review ? " · 待校边" : ok && p.partial ? " · 局部" : ""));
+      tag.setTextColor(ok && (p.review || p.partial) ? 0xffffdb88 : WHITE);
       ((TextView) panel.getChildAt(2)).setText(ok ? "" : p.busy ? "处理中" : "轻点重试");
       loadThumb((ImageView) panel.getChildAt(0), ok ? p.thumb() : null);
       return panel;
@@ -1666,14 +2024,18 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
             ? "正在从原图处理…"
             : !p.error.isEmpty()
                 ? p.error
-                : (p.mode == Vision.DEPTH
-                        ? (p.layers > 0 ? "景深合成" : "单帧高清")
-                        : ScanCopy.name(p.mode))
-                    + "   ·   "
-                    + p.w
-                    + " × "
-                    + p.h
-                    + "   ·   双击放大");
+                : p.partial
+                    ? "只拍到局部 · 缺失内容需补拍"
+                    : p.review
+                        ? "未确认四边，已保留全图 · 点裁剪调整"
+                        : (p.mode == Vision.DEPTH
+                                ? (p.layers > 0 ? "景深合成" : "单帧高清")
+                                : ScanCopy.name(p.mode))
+                            + "   ·   "
+                            + p.w
+                            + " × "
+                            + p.h
+                            + "   ·   双击放大");
     if (p.ready() && !loadedKey.equals(p.image().getPath())) {
       loadedKey = p.image().getPath();
       loadEditor(p.image(), 0);
@@ -2108,8 +2470,8 @@ public final class MainActivity extends Activity implements CameraEngine.Listene
   private void loadImport(ArrayList<Uri> uris, boolean autoFind) {
     grid();
     progress("读取图片", true);
-    boolean phone = autoFind && screen;
-    double capturedRatio = targetRatio;
+    boolean phone = autoFind && screen && !smart;
+    double capturedRatio = autoFind && smart ? Formats.SMART : targetRatio;
     final Book importTarget = book;
     int style = !autoFind ? Vision.ORIGINAL : mode == Vision.DEPTH ? Vision.HD : mode;
     library.io.execute(
